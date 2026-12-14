@@ -218,6 +218,21 @@ class PassConfigKey(str, Enum):
     Default: True
     """
 
+    TL_PPU_D2D_DISPATCH_PINGPONG = "tl.ppu.d2d_dispatch_pingpong"
+    """Alternate CTA dispatch between dies on PPU 1.5 or later (bool, default False).
+
+    Dispatch options require the PPU tvm_ffi backend, PCCL device headers
+    at build time (PCCL_HOME), and libpccl.so.2 at runtime. Each device
+    kernel is configured once before its first launch. PCCL environment
+    overrides take precedence. Without these options PCCL is not loaded.
+    """
+
+    TL_PPU_ONE_BATCH_PER_CE = "tl.ppu.one_batch_per_ce"
+    """Dispatch one batch per CE (bool, default True, PPU tvm_ffi only)."""
+
+    TL_PPU_TB_PER_CU = "tl.ppu.tb_per_cu"
+    """Thread blocks per CU (int, 1–8, default 1, PPU tvm_ffi only)."""
+
     TL_ENABLE_LOWER_LDGSTG = "tl.enable_lower_ldgstg"
     """Enable non-predicated LDG/STG lowering for global memory access.
     When enabled, converts Ramp-based global buffer load/store to ldg/stg intrinsics.
