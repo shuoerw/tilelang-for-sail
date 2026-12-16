@@ -25,7 +25,9 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -189,6 +191,8 @@ inline void EnsureCurrentPPUContext(int device_id) {
 
 struct KernelHandle {
   std::once_flag initialized;
+  std::once_flag cluster_enabled;
+  std::atomic<int> dynamic_smem_limit{-1};
   HGfunction function{nullptr};
 };
 using KernelHandles = std::array<KernelHandle, kMaxNumPPUs>;
@@ -281,6 +285,27 @@ public:
     return func;
   }
 
+  void EnsureDynamicSharedMemory(KernelHandle &handle, size_t bytes) {
+    TVM_FFI_ICHECK_LE(bytes,
+                      static_cast<size_t>(std::numeric_limits<int>::max()))
+        << "Dynamic shared memory size exceeds the driver attribute range";
+    const int requested = static_cast<int>(bytes);
+    if (requested <=
+        handle.dynamic_smem_limit.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    // The limit belongs to the function, not the stream. Never lower it
+    // while another stream may be preparing a larger launch.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (requested > handle.dynamic_smem_limit.load(std::memory_order_relaxed)) {
+      HGGC_DRIVER_CALL(hgFuncSetAttribute(
+          handle.function, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+          requested));
+      handle.dynamic_smem_limit.store(requested, std::memory_order_release);
+    }
+  }
+
 private:
   ffi::Bytes code_;
   ffi::String fmt_;
@@ -306,10 +331,6 @@ public:
     sptr_ = sptr;
     func_name_ = func_name;
     handles_ = &handles;
-    std::fill(dyn_smem_initialized_.begin(), dyn_smem_initialized_.end(),
-              false);
-    std::fill(cluster_attr_initialized_.begin(),
-              cluster_attr_initialized_.end(), false);
     use_dyn_shared_memory_ = false;
     for (const auto &tag : launch_param_tags) {
       if (tag == runtime::launch_param::kUseDynamicSharedMemoryTag) {
@@ -334,21 +355,8 @@ public:
     });
     HGfunction function = handle.function;
 
-    bool need_dyn_attr = use_dyn_shared_memory_ || (wl.dyn_shmem_size > 0);
-    if (need_dyn_attr) {
-      if (!dyn_smem_initialized_[device_id] ||
-          dyn_smem_last_[device_id] != wl.dyn_shmem_size) {
-        HGresult attr_set = hgFuncSetAttribute(
-            function, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            static_cast<int>(wl.dyn_shmem_size));
-        if (attr_set != HGGC_SUCCESS) {
-          TVM_FFI_THROW(InternalError)
-              << "Failed to set the allowed dynamic shared memory size to "
-              << wl.dyn_shmem_size;
-        }
-        dyn_smem_last_[device_id] = wl.dyn_shmem_size;
-        dyn_smem_initialized_[device_id] = true;
-      }
+    if (use_dyn_shared_memory_ || wl.dyn_shmem_size > 0) {
+      m_->EnsureDynamicSharedMemory(handle, wl.dyn_shmem_size);
     }
 
     HGstream strm = static_cast<HGstream>(
@@ -385,17 +393,10 @@ public:
       config.blockDimZ = wl.block_dim(2);
       config.sharedMemBytes = wl.dyn_shmem_size;
 
-      if (!cluster_attr_initialized_[device_id]) {
-        HGresult attr_result = hgFuncSetAttribute(
-            function, HG_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1);
-        if (attr_result != HGGC_SUCCESS) {
-          const char *msg;
-          hgGetErrorName(attr_result, &msg);
-          TVM_FFI_THROW(InternalError) << "Failed to set cluster attribute for "
-                                       << func_name_ << ": " << msg;
-        }
-        cluster_attr_initialized_[device_id] = true;
-      }
+      std::call_once(handle.cluster_enabled, [&] {
+        HGGC_DRIVER_CALL(hgFuncSetAttribute(
+            function, HG_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
+      });
 
       result = hgLaunchKernelEx(&config, function, void_args, nullptr);
     } else if (launch_param_config_.use_programtic_dependent_launch()) {
@@ -469,9 +470,6 @@ private:
   KernelHandles *handles_;
   runtime::LaunchParamConfig launch_param_config_;
   bool use_dyn_shared_memory_{false};
-  mutable std::array<size_t, kMaxNumPPUs> dyn_smem_last_;
-  mutable std::array<bool, kMaxNumPPUs> dyn_smem_initialized_;
-  mutable std::array<bool, kMaxNumPPUs> cluster_attr_initialized_;
 };
 
 } // anonymous namespace
