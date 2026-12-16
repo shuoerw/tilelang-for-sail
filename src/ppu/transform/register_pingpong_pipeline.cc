@@ -3,7 +3,7 @@
  * \brief Register ping-pong software pipeline for the inner ki loop.
  *
  * The transformation:
- *   1. Find For loops annotated with "register_pipeline_stage"
+ *   1. Find For loops annotated with "register_pipeline_slots"
  *   2. Collect ping-pong candidate buffers (ldmatrix dests + shared→local
  * loads)
  *   3. Split loop body into load_group / compute_group
@@ -36,7 +36,7 @@
 #include <utility>
 #include <vector>
 
-#include "op/builtin.h"
+#include "ppu/op/builtin.h"
 #include "tirx/transform/ir_utils.h"
 
 namespace tvm {
@@ -47,10 +47,8 @@ using namespace tirx::transform;
 using ffi::Array;
 using ffi::GetRef;
 using ffi::Map;
-using ffi::ObjectPtr;
 using ffi::ObjectRef;
 using ffi::Optional;
-using ffi::String;
 
 namespace {
 
@@ -62,7 +60,9 @@ using BufferSlotMap =
 // Constants
 // ---------------------------------------------------------------------------
 
-static constexpr const char *kRegisterPipelineStage = "register_pipeline_stage";
+static constexpr const char *kRegisterPipelineSlots = "register_pipeline_slots";
+// Nested iterations accumulate separately for the load and compute groups.
+static constexpr int64_t kMaxFootprintIterations = 256;
 
 // ldmatrix intrinsics whose destination local buffer is a ping-pong candidate.
 static bool IsLdmatrixOp(const std::string &name) {
@@ -402,10 +402,10 @@ public:
 private:
   void VisitBufferUse(const Buffer &buffer) final {
     auto check = [&](const PrimExpr &expr) {
+      // A pure call can read mutable storage through a pointer argument.
       if (SideEffect(expr) != CallEffectKind::kPure ||
-          UsesVar(expr, [&](const VarNode *var) {
-            return allocations_.count(GetRef<Var>(var)) != 0;
-          }))
+          UsesVar(expr,
+                  [](const VarNode *var) { return var->dtype.is_handle(); }))
         safe = false;
     };
     check(buffer->elem_offset);
@@ -546,7 +546,7 @@ private:
 
   const BufferSlotMap &allocations_;
   arith::Analyzer analyzer_;
-  int64_t remaining_iterations_{1024};
+  int64_t remaining_iterations_{kMaxFootprintIterations};
 };
 
 // ---------------------------------------------------------------------------
@@ -597,30 +597,13 @@ static Stmt Instantiate(const Array<Stmt> &stmts, const Var &loop_var,
 // ---------------------------------------------------------------------------
 
 static Buffer CreateSlotBuffer(const Buffer &original, int slot_id) {
-  std::string suffix = "_" + std::to_string(slot_id);
-  // Preserve the original scope via its type_annotation
-  Var new_var(original->data->name_hint + suffix,
-              original->data->type_annotation);
-  return Buffer(new_var, original->dtype, original->shape, original->strides,
-                original->elem_offset, original->name + suffix,
-                original->data_alignment, original->offset_factor,
-                original->buffer_type);
-}
-
-// ---------------------------------------------------------------------------
-// Helper: Strip annotation from a For loop
-// ---------------------------------------------------------------------------
-
-static Stmt StripForAnnotation(const For &op) {
-  Map<String, ffi::Any> anns;
-  for (const auto &kv : op->annotations) {
-    if (kv.first != kRegisterPipelineStage) {
-      anns.Set(kv.first, kv.second);
-    }
-  }
-  For loop = op;
-  loop.CopyOnWrite()->annotations = std::move(anns);
-  return loop;
+  const std::string suffix = "_" + std::to_string(slot_id);
+  Buffer slot = original;
+  auto *node = slot.CopyOnWrite();
+  node->data =
+      Var(original->data->name_hint + suffix, original->data->type_annotation);
+  node->name = original->name + suffix;
+  return slot;
 }
 
 // ---------------------------------------------------------------------------
@@ -637,7 +620,7 @@ public:
     int pipeline_loops = 0;
     for (const Stmt &stmt : block_stmts) {
       if (auto loop = stmt.as<For>();
-          loop && loop.value()->annotations.count(kRegisterPipelineStage)) {
+          loop && loop.value()->annotations.count(kRegisterPipelineSlots)) {
         annotated_loop = loop;
         ++pipeline_loops;
       }
@@ -662,15 +645,10 @@ public:
     For ann_loop = annotated_loop.value();
     SBlock block = GetRef<SBlock>(op);
 
-    // Get stage from annotation
-    auto stage_opt = ann_loop->annotations.Get(kRegisterPipelineStage);
-    if (!stage_opt)
-      return StripAndReturn(block, ann_loop);
-    auto stage_val = GetAnnotationInt(stage_opt.value());
-    if (!stage_val.has_value() || stage_val.value() <= 1) {
-      return StripAndReturn(block, ann_loop);
-    }
-    int stage = static_cast<int>(stage_val.value());
+    auto slots =
+        GetAnnotationInt(ann_loop->annotations.at(kRegisterPipelineSlots));
+    if (!slots || slots.value() <= 1)
+      return block;
 
     const auto *minimum = ann_loop->min.as<IntImmNode>();
     if (!minimum ||
@@ -678,16 +656,17 @@ public:
         (ann_loop->kind != ForKind::kSerial &&
          ann_loop->kind != ForKind::kUnrolled) ||
         op->init.defined() || !op->match_buffers.empty()) {
-      return StripAndReturn(block, ann_loop);
+      return block;
     }
 
     // Get extent
     const auto *extent_imm = ann_loop->extent.as<IntImmNode>();
     if (!extent_imm || extent_imm->value <= 1) {
-      return StripAndReturn(block, ann_loop);
+      return block;
     }
     int num_ki = static_cast<int>(extent_imm->value);
-    int factor = std::min(stage, num_ki);
+    const int num_slots =
+        static_cast<int>(std::min(slots.value(), extent_imm->value));
 
     // Collect ping-pong candidates from this loop's body
     LdmatrixDestCollector ld_collector;
@@ -702,18 +681,18 @@ public:
                     stl_collector.dest_data_vars.end());
 
     if (pingpong.empty())
-      return StripAndReturn(block, ann_loop);
+      return block;
     for (const Stmt &stmt : block_stmts) {
       if (!stmt.same_as(ann_loop) && ReferencesAny(stmt, pingpong))
-        return StripAndReturn(block, ann_loop);
+        return block;
     }
     for (const auto &region : op->reads) {
       if (pingpong.count(region->buffer->data))
-        return StripAndReturn(block, ann_loop);
+        return block;
     }
     for (const auto &region : op->writes) {
       if (pingpong.count(region->buffer->data))
-        return StripAndReturn(block, ann_loop);
+        return block;
     }
 
     // Build slot_buffers from THIS SBlock's alloc_buffers
@@ -725,11 +704,11 @@ public:
       if (!pingpong.count(buf->data))
         continue;
       if (GetBufferScope(buf) != "local")
-        return StripAndReturn(block, ann_loop);
+        return block;
       allocations.emplace(buf->data, buf);
       std::vector<Buffer> bufs;
-      bufs.reserve(factor);
-      for (int slot = 0; slot < factor; slot++) {
+      bufs.reserve(num_slots);
+      for (int slot = 0; slot < num_slots; slot++) {
         bufs.push_back(CreateSlotBuffer(buf, slot));
       }
       slot_buffers[buf->data] = std::move(bufs);
@@ -737,7 +716,7 @@ public:
 
     // Only proceed if every ping-pong buffer has a matching allocation
     if (slot_buffers.size() != pingpong.size()) {
-      return StripAndReturn(block, ann_loop);
+      return block;
     }
 
     // Split loop body into load / compute groups
@@ -762,7 +741,7 @@ public:
         for (const Var &var : load.writes) {
           if (preceding_computes.reads.count(var) ||
               preceding_computes.writes.count(var))
-            return StripAndReturn(block, ann_loop);
+            return block;
         }
         load_stmts.push_back(s);
       } else {
@@ -772,7 +751,7 @@ public:
     }
 
     if (load_stmts.empty() || compute_stmts.empty()) {
-      return StripAndReturn(block, ann_loop);
+      return block;
     }
 
     PipelineAccesses loads, computes;
@@ -781,14 +760,14 @@ public:
     for (const Stmt &stmt : compute_stmts)
       computes(stmt);
     if (!loads.safe || !computes.safe)
-      return StripAndReturn(block, ann_loop);
+      return block;
     for (const Var &var : loads.writes) {
       if (!pp_vars.count(var))
-        return StripAndReturn(block, ann_loop);
+        return block;
     }
     for (const Var &var : loads.reads) {
       if (pp_vars.count(var) || computes.writes.count(var)) {
-        return StripAndReturn(block, ann_loop);
+        return block;
       }
     }
 
@@ -798,7 +777,7 @@ public:
     for (const Stmt &stmt : compute_stmts)
       uses(stmt);
     if (!uses.ReadsCoveredBy(definitions))
-      return StripAndReturn(block, ann_loop);
+      return block;
 
     // Build slot map for a given slot index
     auto build_slot_map = [&slot_buffers](int slot) {
@@ -818,20 +797,20 @@ public:
 
     // Steady state: for k in [0, num_ki - 2]
     for (int k = 0; k < num_ki - 1; k++) {
-      // ld(k+1) → slot (k+1) % factor
+      // ld(k+1) → slot (k+1) % num_slots
       unrolled.push_back(Instantiate(load_stmts, loop_var,
                                      minimum->value + k + 1,
-                                     build_slot_map((k + 1) % factor)));
-      // mma(k) → slot k % factor
+                                     build_slot_map((k + 1) % num_slots)));
+      // mma(k) → slot k % num_slots
       unrolled.push_back(Instantiate(compute_stmts, loop_var,
                                      minimum->value + k,
-                                     build_slot_map(k % factor)));
+                                     build_slot_map(k % num_slots)));
     }
 
-    // Epilogue: mma(num_ki - 1) → slot (num_ki - 1) % factor
+    // Epilogue: mma(num_ki - 1) → slot (num_ki - 1) % num_slots
     unrolled.push_back(Instantiate(compute_stmts, loop_var,
                                    minimum->value + num_ki - 1,
-                                   build_slot_map((num_ki - 1) % factor)));
+                                   build_slot_map((num_ki - 1) % num_slots)));
 
     Stmt new_body = MakeSeq(unrolled);
 
@@ -866,34 +845,20 @@ private:
     node->alloc_buffers = alloc_buffers;
     return result;
   }
-
-  // Strip annotation and return the SBlock with original alloc_buffers
-  Stmt StripAndReturn(const SBlock &op, const For &loop) {
-    return ReplaceLoop(op, loop, StripForAnnotation(loop), op->alloc_buffers);
-  }
 };
 
-// ---------------------------------------------------------------------------
-// Fallback: strip remaining annotations (safety net)
-// ---------------------------------------------------------------------------
-
+// The annotation is internal to this pass, even when rewriting is disabled.
 class StripAnnotationMutator : public StmtMutator {
 public:
   Stmt VisitStmt_(const ForNode *op) final {
     Stmt body = VisitStmt(op->body);
-    bool has_anno = op->annotations.count(kRegisterPipelineStage);
-    if (!has_anno && body.same_as(op->body)) {
+    const bool annotated = op->annotations.count(kRegisterPipelineSlots);
+    if (!annotated && body.same_as(op->body))
       return GetRef<Stmt>(op);
-    }
-    Map<String, ffi::Any> anns;
-    for (const auto &kv : op->annotations) {
-      if (kv.first != kRegisterPipelineStage) {
-        anns.Set(kv.first, kv.second);
-      }
-    }
     auto n = CopyOnWrite(op);
     n->body = std::move(body);
-    n->annotations = std::move(anns);
+    if (annotated)
+      n->annotations.erase(kRegisterPipelineSlots);
     return Stmt(n);
   }
 };
@@ -902,7 +867,7 @@ public:
 // Main pass implementation
 // ---------------------------------------------------------------------------
 
-static PrimFunc RegisterPingPongPipelineImpl(PrimFunc func) {
+static bool HasUnsupportedMetadata(const PrimFunc &func) {
   bool unsupported_metadata =
       func->attrs.defined() && func->attrs->dict.count(attr::kSafeValueMap);
   PostOrderVisit(func->body, [&](const ObjectRef &node) {
@@ -917,21 +882,25 @@ static PrimFunc RegisterPingPongPipelineImpl(PrimFunc func) {
           block->annotations.count(attr::kSafeValueMap) != 0;
     }
   });
+  return unsupported_metadata;
+}
+
+static PrimFunc RegisterPingPongPipelineImpl(PrimFunc func, bool enabled) {
   Stmt new_body = func->body;
-  if (!unsupported_metadata) {
+  if (enabled && !HasUnsupportedMetadata(func)) {
     RegisterPingPongRewriter rewriter;
     new_body = rewriter(new_body);
   }
-
-  // Safety net: strip any remaining annotations that weren't processed
+  const bool rewritten = !new_body.same_as(func->body);
   StripAnnotationMutator stripper;
   new_body = stripper(new_body);
 
   if (new_body.same_as(func->body))
     return func;
 
-  auto fptr = func.CopyOnWrite();
-  fptr->body = tirx::ConvertSSA(std::move(new_body));
+  if (rewritten)
+    new_body = tirx::ConvertSSA(std::move(new_body));
+  func.CopyOnWrite()->body = std::move(new_body);
   return func;
 }
 
@@ -943,7 +912,9 @@ static PrimFunc RegisterPingPongPipelineImpl(PrimFunc func) {
 
 Pass RegisterPingPongPipeline_Pass() {
   auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    return RegisterPingPongPipelineImpl(std::move(f));
+    bool enabled =
+        ctx->GetConfig<Bool>(kEnablePPURegisterPipeline, Bool(true)).value();
+    return RegisterPingPongPipelineImpl(std::move(f), enabled);
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.ppu.RegisterPingPongPipeline",
                             {});

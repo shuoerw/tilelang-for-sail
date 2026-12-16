@@ -29,7 +29,7 @@ def test_matrix_load_destinations_are_double_buffered(name):
         args += [T.IntImm("int32", 0), T.IntImm("int32", 0)]
     load = T.Evaluate(T.Call("handle", tvm.ir.Op.get(name), args))
     consume = T.BufferStore(output, T.BufferLoad(local, [0]), [ki])
-    loop = T.For(ki, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(ki, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume]), annotations={"register_pipeline_slots": 2})
     block = T.SBlock([], [], [], "gemm", loop, alloc_buffers=[local, output])
     func = T.PrimFunc([], T.SBlockRealize([], True, block))
     mod = tilelang.ppu.transform.RegisterPingPongPipeline()(tvm.IRModule({"main": func}))
@@ -71,7 +71,7 @@ def _scalar_pipeline(minimum=0, unsafe=None):
     elif unsafe == "allocation":
         scratch = T.decl_buffer((16,), "float32", name="scratch", scope="shared")
         stmts = [T.AllocBuffer(scratch), T.BufferStore(local, T.BufferLoad(scratch, [k]), [0]), compute]
-    loop = T.For(k, minimum, 2, T.ForKind.SERIAL, T.SeqStmt(stmts), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, minimum, 2, T.ForKind.SERIAL, T.SeqStmt(stmts), annotations={"register_pipeline_slots": 2})
     block = T.SBlock([], [], [], "pipeline", loop, init=init, alloc_buffers=[local, output])
     func = T.PrimFunc([shared.data], T.SBlockRealize([], True, block))
     return tilelang.ppu.transform.RegisterPingPongPipeline()(tvm.IRModule({"main": func}))["main"].body.block
@@ -87,13 +87,21 @@ def test_nonzero_loop_minimum_is_preserved():
     assert [b.name for b in result.alloc_buffers] == ["reg_0", "reg_1", "output"]
 
 
+def test_disabled_register_pipeline_keeps_loop_and_removes_annotation():
+    with tvm.transform.PassContext(config={"tl.ppu.enable_register_pipeline": False}):
+        result = _scalar_pipeline()
+    assert isinstance(result.body, T.For)
+    assert "register_pipeline_slots" not in result.body.annotations
+    assert [b.name for b in result.alloc_buffers] == ["reg", "output"]
+
+
 @pytest.mark.parametrize(
     "unsafe", ["shared_write", "alias_write", "barrier", "init", "load_after_compute", "conditional", "unknown_call", "allocation"]
 )
 def test_unsafe_pipeline_keeps_original_storage_and_order(unsafe):
     result = _scalar_pipeline(unsafe=unsafe)
     assert isinstance(result.body, T.For)
-    assert "register_pipeline_stage" not in result.body.annotations
+    assert "register_pipeline_slots" not in result.body.annotations
     assert [b.name for b in result.alloc_buffers] == ["reg", "output"]
     if unsafe == "init":
         assert result.init.buffer.data.same_as(result.alloc_buffers[0].data)
@@ -108,7 +116,7 @@ def test_pipeline_preserves_typed_strided_view_reads_and_writes():
     indices = [T.IntImm("int32", 0), T.IntImm("int32", 1)]
     load = T.BufferStore(view, T.BufferLoad(shared, [k]), indices)
     consume = T.BufferStore(output, T.BufferLoad(view, indices), [k])
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume]), annotations={"register_pipeline_slots": 2})
     block = T.SBlock([], [], [], "pipeline", loop, alloc_buffers=[storage, output])
     func = T.PrimFunc([shared.data], T.SBlockRealize([], True, block))
     result = tilelang.ppu.transform.RegisterPingPongPipeline()(tvm.IRModule({"main": func}))["main"].body.block
@@ -157,7 +165,7 @@ def test_pipeline_preserves_surrounding_statements_and_storage(outside_use, posi
     k = T.Var("k", "int32")
     load = T.BufferStore(reg, T.BufferLoad(shared, [k]), [0])
     compute = T.BufferStore(output, T.BufferLoad(reg, [0]), [k])
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
     surrounding = T.BufferStore(output, T.FloatImm("float32", 0), [0])
     if outside_use == "read":
         surrounding = T.BufferStore(output, T.BufferLoad(view, [0]), [0])
@@ -192,7 +200,7 @@ def test_pipeline_preserves_surrounding_statements_and_storage(outside_use, posi
     names = [buf.name for buf in result.alloc_buffers]
     if outside_use is None:
         assert names == ["reg_0", "reg_1", "output"]
-        assert "register_pipeline_stage" not in result.script()
+        assert "register_pipeline_slots" not in result.script()
         assert "for k" not in result.script()
     else:
         assert names == ["reg", "output"]
@@ -219,7 +227,7 @@ def test_register_setup_before_load_requires_independence(dependency):
         setup = T.BufferStore(shared, T.BufferLoad(a, [k]), [k])
     load = T.BufferStore(b, T.BufferLoad(shared, [k]), [0])
     compute = T.BufferStore(output, T.BufferLoad(prepared, [0]) + T.BufferLoad(b, [0]), [k])
-    loop = T.For(k, 0, 2, T.ForKind.UNROLLED, T.SeqStmt([setup, load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.UNROLLED, T.SeqStmt([setup, load, compute]), annotations={"register_pipeline_slots": 2})
     block = T.SBlock([], [], [], "gemm", loop, alloc_buffers=[prepared, b, output])
     func = T.PrimFunc([shared.data, a.data], T.SBlockRealize([], True, block))
     result = tilelang.ppu.transform.RegisterPingPongPipeline()(tvm.IRModule({"main": func}))["main"].body.block
@@ -257,7 +265,7 @@ def test_all_accepted_pointer_expressions_use_slot_storage(pointer):
     elif pointer == "access_ptr":
         argument = T.Call("handle", tvm.ir.Op.get("tl.access_ptr"), [T.BufferLoad(reg, [0]), 1, 1])
     compute = T.BufferStore(output, T.call_pure_extern("float32", "read_register", argument), [k])
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
     _, after = _rewrite_loop(loop, shared, reg, output)
     result = after["main"].body.block
     assert [buf.name for buf in result.alloc_buffers] == ["reg_0", "reg_1", "output"]
@@ -323,7 +331,7 @@ def test_register_values_preserve_iteration_semantics(carried):
     k = T.Var("k", "int32")
     load = T.BufferStore(reg, T.BufferLoad(shared, [k]), [k // 2 if carried else 0])
     compute = T.BufferStore(output, T.BufferLoad(reg, [0]), [k])
-    loop = T.For(k, 0, 4, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 4, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
     before, after = _rewrite_loop(loop, shared, reg, output)
     expected = [10, 20, 20, 20] if carried else [10, 20, 30, 40]
     assert _execute_scalar(before["main"], shared, output) == expected
@@ -352,7 +360,7 @@ def test_matrix_load_requires_coverage_of_consumed_storage(consumer):
         view = T.decl_buffer((8,), "float32", name="view", scope="local", data=reg.data)
         value = T.Cast("float16", T.BufferLoad(view, [4]))
     compute = T.BufferStore(output, value, [k])
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
     _, after = _rewrite_loop(loop, shared, reg, output)
     result = after["main"].body.block
     assert isinstance(result.body, T.For)
@@ -367,11 +375,34 @@ def test_nested_loops_have_independent_ssa_variables():
     k, i, j = [T.Var(name, "int32") for name in ("k", "i", "j")]
     load = T.For(i, 0, 2, T.ForKind.SERIAL, T.BufferStore(reg, T.BufferLoad(shared, [k * 2 + i]), [i]))
     compute = T.For(j, 0, 2, T.ForKind.SERIAL, T.BufferStore(output, T.BufferLoad(reg, [j]), [k * 2 + j]))
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
     before, after = _rewrite_loop(loop, shared, reg, output)
     assert [b.name for b in after["main"].body.block.alloc_buffers] == ["reg_0", "reg_1", "output"]
     assert _execute_scalar(before["main"], shared, output) == [10, 20, 30, 40]
     assert _execute_scalar(after["main"], shared, output) == [10, 20, 30, 40]
+
+
+@pytest.mark.parametrize("cols,expected_slots", [(15, 2), (16, 1)])
+def test_footprint_budget_counts_nested_iterations(cols, expected_slots):
+    # Each group visits 16 outer iterations and 16 * cols inner iterations.
+    size = 16 * cols
+    shared = T.decl_buffer((2 * size,), "float32", name="shared", scope="shared")
+    reg = T.decl_buffer((size,), "float32", name="reg", scope="local")
+    output = T.decl_buffer((2 * size,), "float32", name="output", scope="local")
+    k = T.Var("k", "int32")
+
+    def nest(make_body):
+        i, j = T.Var("i", "int32"), T.Var("j", "int32")
+        body = make_body(i * cols + j)
+        return T.For(i, 0, 16, T.ForKind.SERIAL, T.For(j, 0, cols, T.ForKind.SERIAL, body))
+
+    load = nest(lambda idx: T.BufferStore(reg, T.BufferLoad(shared, [k * size + idx]), [idx]))
+    compute = nest(lambda idx: T.BufferStore(output, T.BufferLoad(reg, [idx]), [k * size + idx]))
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
+    _, after = _rewrite_loop(loop, shared, reg, output)
+    block = after["main"].body.block
+    assert len(block.alloc_buffers) == expected_slots + 1
+    assert isinstance(block.body, T.For) == (expected_slots == 1)
 
 
 def test_predicated_load_does_not_establish_iteration_local_values():
@@ -381,7 +412,7 @@ def test_predicated_load_does_not_establish_iteration_local_values():
     k = T.Var("k", "int32")
     load = T.BufferStore(reg, T.BufferLoad(shared, [k]), [0], predicate=k == 0)
     compute = T.BufferStore(output, T.BufferLoad(reg, [0]), [k])
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
     _, after = _rewrite_loop(loop, shared, reg, output)
     result = after["main"].body.block
     assert isinstance(result.body, T.For)
@@ -389,10 +420,12 @@ def test_predicated_load_does_not_establish_iteration_local_values():
 
 
 @pytest.mark.parametrize("matrix", [False, True])
-def test_mutable_address_metadata_keeps_original_schedule(matrix):
+@pytest.mark.parametrize("indirect", [False, True])
+def test_mutable_address_metadata_keeps_original_schedule(matrix, indirect):
     shared = T.decl_buffer((1024,), "float32", name="shared", scope="shared")
     state = T.decl_buffer((1,), "int32", name="state", scope="local")
-    source_view = T.decl_buffer((4,), "float32", name="source_view", data=shared.data, scope="shared", elem_offset=T.BufferLoad(state, [0]))
+    offset = T.call_pure_extern("int32", "read_offset", state.data) if indirect else T.BufferLoad(state, [0])
+    source_view = T.decl_buffer((4,), "float32", name="source_view", data=shared.data, scope="shared", elem_offset=offset)
     reg = T.decl_buffer((4 if matrix else 1,), "float32", name="reg", scope="local")
     output = T.decl_buffer((2,), "float32", name="output", scope="local")
     k = T.Var("k", "int32")
@@ -403,7 +436,7 @@ def test_mutable_address_metadata_keeps_original_schedule(matrix):
         load = T.Evaluate(T.Call("handle", tvm.ir.Op.get("tl.ptx_ldmatrix"), [False, 4, src, dst]))
     consume = T.BufferStore(output, T.BufferLoad(reg, [0]), [k])
     advance = T.BufferStore(state, k + 1, [0])
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume, advance]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume, advance]), annotations={"register_pipeline_slots": 2})
     body = T.SeqStmt([T.BufferStore(state, T.IntImm("int32", 0), [0]), loop])
     block = T.SBlock([], [], [], "gemm", body, alloc_buffers=[state, reg, output])
     func = T.PrimFunc([shared.data], T.SBlockRealize([], True, block))
@@ -430,7 +463,7 @@ def test_opaque_mma_pointer_operands_keep_dependencies(pointer):
         destination = T.call_pure_extern("handle", "forward_accumulator", accum.data)
     args = ["m16n16k16", "row", "col", "fp16", "fp16", "fp32", reg.data, 0, b.data, 0, destination, 0, False]
     compute = T.Evaluate(T.Call("float32", tvm.ir.Op.get("tirx.ptx_mma"), args))
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, compute]), annotations={"register_pipeline_slots": 2})
     body = T.SeqStmt([T.BufferStore(accum, T.FloatImm("float32", 0), [0]), loop])
     block = T.SBlock([], [], [], "gemm", body, alloc_buffers=[reg, accum])
     func = T.PrimFunc([shared.data, b.data], T.SBlockRealize([], True, block))
@@ -453,7 +486,7 @@ def test_enclosing_metadata_preserves_register_schedule(metadata, key):
     k = T.Var("k", "int32")
     load = T.BufferStore(reg, T.BufferLoad(shared, [k]), [0])
     consume = T.BufferStore(output, T.BufferLoad(reg, [0]), [k])
-    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume]), annotations={"register_pipeline_stage": 2})
+    loop = T.For(k, 0, 2, T.ForKind.SERIAL, T.SeqStmt([load, consume]), annotations={"register_pipeline_slots": 2})
     data = reg.data if key == "register" else shared.data
     mapping = {data: T.BufferLoad(output, [0])}
     annotations = {"safe_value_map": mapping} if metadata == "safe_block" else {}
@@ -476,6 +509,6 @@ def test_enclosing_metadata_preserves_register_schedule(metadata, key):
         result.body, lambda n: loops.append(n) if isinstance(n, T.For) else blocks.append(n) if isinstance(n, T.SBlock) else None
     )
     assert len(loops) == 1
-    assert "register_pipeline_stage" not in loops[0].annotations
+    assert "register_pipeline_slots" not in loops[0].annotations
     tvm.ir.assert_structural_equal(loops[0].body, loop.body)
     assert [b.name for b in blocks[0].alloc_buffers] == ["reg", "output"]

@@ -1,5 +1,6 @@
 """Generated slots and numerical results for the PPU register pipeline."""
 
+import pytest
 import tilelang
 import tilelang.ppu.language as T
 import tilelang.testing
@@ -8,7 +9,8 @@ from testing.python.ppu.kernel.test_ppu_kernel_gemm import matmul
 
 
 @tilelang.testing.requires_ppu
-def test_ppu_gemm_register_pingpong_slots():
+@pytest.mark.parametrize("enabled", [True, False])
+def test_ppu_gemm_register_pingpong_slots(enabled):
     program = matmul(
         512,
         1024,
@@ -24,12 +26,15 @@ def test_ppu_gemm_register_pingpong_slots():
         0,
         128,
     )
-    kernel = tilelang.compile(program, out_idx=[2])
+    configs = {} if enabled else {tilelang.PassConfigKey.TL_PPU_ENABLE_REGISTER_PIPELINE: False}
+    kernel = tilelang.compile(program, out_idx=[2], pass_configs=configs)
     source = kernel.get_kernel_source()
 
-    for name in ("A_local_0", "A_local_1", "B_local_0", "B_local_1"):
-        assert name in source
-    assert "register_pipeline_stage" not in source
+    for operand in ("A", "B"):
+        assert (f"{operand}_local_0[" in source) == enabled
+        if enabled:
+            assert f"{operand}_local_1[" in source
+    assert "register_pipeline_slots" not in source
 
     import torch
 

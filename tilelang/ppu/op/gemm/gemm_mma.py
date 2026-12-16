@@ -256,7 +256,7 @@ class PPUGemmMMA(GemmBase):
         assert is_full_region(C_region), "Fragment output C must be a full region"
 
         # Mark candidates; the pass validates whether loads can move safely.
-        pipeline_annotations = {"register_pipeline_stage": 2}
+        pipeline_annotations = {"register_pipeline_slots": 2}
 
         sfa_local_size = (warp_rows + 3) // 4
         sfb_local_size = (warp_cols + 3) // 4
