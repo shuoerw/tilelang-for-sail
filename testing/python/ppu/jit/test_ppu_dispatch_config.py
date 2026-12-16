@@ -5,6 +5,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -100,6 +101,24 @@ def test_concurrent_first_launch_shares_host_module():
     assert all(module.same_as(modules[0]) for module in modules)
 
 
+def _launch_concurrently(kernel):
+    device = torch.cuda.current_device()
+    start = threading.Barrier(4, timeout=30)
+
+    def launch(index):
+        with torch.cuda.device(device), torch.cuda.stream(torch.cuda.Stream(device=device)):
+            a = torch.arange(256, dtype=torch.float32, device="cuda") + index
+            b = torch.empty_like(a)
+            start.wait()
+            for _ in range(2):
+                b.zero_()
+                kernel(a, b)
+                torch.testing.assert_close(b, a + 1)
+
+    with ThreadPoolExecutor(max_workers=start.parties) as pool:
+        list(pool.map(launch, range(start.parties)))
+
+
 def _run_dispatch_cases():
     default = _compile({})
     off = _compile({PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG: False})
@@ -111,13 +130,8 @@ def _run_dispatch_cases():
         }
     )
     assert default is not off and off is not on and default is not on
-    a = torch.arange(256, dtype=torch.float32, device="cuda")
-    b = torch.empty_like(a)
     for kernel in (default, off, on):
-        for _ in range(2):
-            b.zero_()
-            kernel(a, b)
-            torch.testing.assert_close(b, a + 1)
+        _launch_concurrently(kernel)
 
 
 @tilelang.testing.requires_ppu_compute_version(1, 5)
@@ -125,13 +139,15 @@ def test_dispatch_config_is_per_compilation():
     try:
         _run_dispatch_cases()
     except RuntimeError as exc:
-        if "requires rebuilding TileLang with PCCL_HOME" in str(exc):
+        if "requires rebuilding TileLang with PCCL_HOME" in str(exc) or (
+            "Cannot load PCCL: libpccl.so.2: cannot open shared object file: No such file or directory" in str(exc)
+        ):
             pytest.skip(str(exc))
         raise
 
 
 @tilelang.testing.requires_ppu_compute_version(1, 5)
-def test_dispatch_calls_pccl_once_per_configured_kernel(tmp_path):
+def test_dispatch_calls_pccl_once_per_kernel_on_compile_and_cache_hit(tmp_path):
     sdk = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
     pccl = Path(os.environ.get("PCCL_HOME", "/usr/local/pccl"))
     if not (pccl / "include/pccl_device/kernel_dispatch.h").is_file():
@@ -154,15 +170,28 @@ def test_dispatch_calls_pccl_once_per_configured_kernel(tmp_path):
     # Isolate the loader's process-wide PCCL handle from the real runtime tests.
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(tmp_path), env.get("LD_LIBRARY_PATH"))))
-    result = subprocess.run(
-        [sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])['_run_dispatch_cases']()", __file__],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if result.returncode and "requires rebuilding TileLang with PCCL_HOME" in result.stderr:
-        pytest.skip("TileLang built without PCCL dispatch support")
-    assert result.returncode == 0, result.stderr
-    calls = [line for line in result.stderr.splitlines() if line.startswith("PCCL_DISPATCH ")]
-    assert calls == ["PCCL_DISPATCH 0 1 1", "PCCL_DISPATCH 1 0 2"]
+    env["TILELANG_CACHE_DIR"] = str(tmp_path / "cache")
+    env["TILELANG_DISABLE_CACHE"] = "0"
+    for phase in ("cold", "warm"):
+        result = subprocess.run(
+            [sys.executable, __file__, phase],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if result.returncode and "requires rebuilding TileLang with PCCL_HOME" in result.stderr:
+            pytest.skip("TileLang built without PCCL dispatch support")
+        assert result.returncode == 0, f"{phase} cache: {result.stderr}"
+        calls = [line for line in result.stderr.splitlines() if line.startswith("PCCL_DISPATCH ")]
+        assert calls == ["PCCL_DISPATCH 0 1 1", "PCCL_DISPATCH 1 0 2"], phase
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["warm"]:
+        with patch.object(JITKernel, "_compile_and_create_adapter", side_effect=AssertionError("Expected a disk cache hit")):
+            _run_dispatch_cases()
+    elif sys.argv[1:] == ["cold"]:
+        _run_dispatch_cases()
+    else:
+        tilelang.testing.main()
