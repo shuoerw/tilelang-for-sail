@@ -1,5 +1,10 @@
+import os
+import shlex
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 import torch
@@ -95,8 +100,7 @@ def test_concurrent_first_launch_shares_host_module():
     assert all(module.same_as(modules[0]) for module in modules)
 
 
-@tilelang.testing.requires_ppu_compute_version(1, 5)
-def test_dispatch_config_is_per_compilation():
+def _run_dispatch_cases():
     default = _compile({})
     off = _compile({PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG: False})
     on = _compile(
@@ -110,11 +114,55 @@ def test_dispatch_config_is_per_compilation():
     a = torch.arange(256, dtype=torch.float32, device="cuda")
     b = torch.empty_like(a)
     for kernel in (default, off, on):
-        b.zero_()
-        try:
+        for _ in range(2):
+            b.zero_()
             kernel(a, b)
-        except RuntimeError as exc:
-            if kernel is off and "requires rebuilding TileLang with PCCL_HOME" in str(exc):
-                pytest.skip(str(exc))
-            raise
-        torch.testing.assert_close(b, a + 1)
+            torch.testing.assert_close(b, a + 1)
+
+
+@tilelang.testing.requires_ppu_compute_version(1, 5)
+def test_dispatch_config_is_per_compilation():
+    try:
+        _run_dispatch_cases()
+    except RuntimeError as exc:
+        if "requires rebuilding TileLang with PCCL_HOME" in str(exc):
+            pytest.skip(str(exc))
+        raise
+
+
+@tilelang.testing.requires_ppu_compute_version(1, 5)
+def test_dispatch_calls_pccl_once_per_configured_kernel(tmp_path):
+    sdk = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
+    pccl = Path(os.environ.get("PCCL_HOME", "/usr/local/pccl"))
+    if not (pccl / "include/pccl_device/kernel_dispatch.h").is_file():
+        pytest.skip("PCCL device headers required for the dispatch stub")
+    subprocess.run(
+        [
+            *shlex.split(os.environ.get("CXX", "c++")),
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            f"-I{pccl}/include",
+            f"-I{sdk}/include",
+            f"-I{sdk}/targets/x86_64-linux/include",
+            str(Path(__file__).with_name("pccl_dispatch_stub.cc")),
+            "-o",
+            str(tmp_path / "libpccl.so.2"),
+        ],
+        check=True,
+    )
+    # Isolate the loader's process-wide PCCL handle from the real runtime tests.
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(tmp_path), env.get("LD_LIBRARY_PATH"))))
+    result = subprocess.run(
+        [sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])['_run_dispatch_cases']()", __file__],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode and "requires rebuilding TileLang with PCCL_HOME" in result.stderr:
+        pytest.skip("TileLang built without PCCL dispatch support")
+    assert result.returncode == 0, result.stderr
+    calls = [line for line in result.stderr.splitlines() if line.startswith("PCCL_DISPATCH ")]
+    assert calls == ["PCCL_DISPATCH 0 1 1", "PCCL_DISPATCH 1 0 2"]
