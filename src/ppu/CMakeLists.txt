@@ -28,40 +28,6 @@ set(PPU_SDK_ROOT "${_TILELANG_PPU_SDK_DEFAULT}" CACHE PATH
     "PPU SDK root directory")
 unset(_TILELANG_PPU_SDK_DEFAULT)
 
-# Recheck both the location and the optional API on each configure: PCCL_HOME
-# can change and an installation can be upgraded in place.
-find_path(_TILELANG_PCCL_INCLUDE_DIR pccl_device/kernel_dispatch.h
-  HINTS ENV PCCL_HOME /usr/local/pccl "${PPU_SDK_ROOT}" PATH_SUFFIXES include NO_CACHE)
-if(_TILELANG_PCCL_INCLUDE_DIR)
-  set(_TILELANG_PCCL_PROBE_INCLUDES "${_TILELANG_PCCL_INCLUDE_DIR}"
-    "${PPU_SDK_ROOT}/include" "${PPU_SDK_ROOT}/targets/x86_64-linux/include")
-  try_compile(TILELANG_HAS_PCCL_DISPATCH
-    SOURCE_FROM_CONTENT pccl_dispatch.cc [=[
-    #include <hggc.h>
-    #include <hggc_runtime_api.h>
-    #include <pccl_device/kernel_dispatch.h>
-    #include <type_traits>
-    int main() {
-      pcclxKernelDispatchConfig_t cfg = PCCLX_KERNEL_DISPATCH_CONFIG_INITIALIZER;
-      cfg.d2dDispPingPongEn = 1;
-      cfg.oneBatchPerCe = 1;
-      cfg.tbPerCu = 1;
-      using Result = decltype(pcclxKernelSetDispatchConfigByHandle(nullptr, &cfg));
-      static_assert(std::is_same<Result, pcclResult_t>::value, "Incompatible PCCL API");
-      return 0;
-    }
-    ]=]
-    CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${_TILELANG_PCCL_PROBE_INCLUDES}"
-    NO_CACHE)
-  if(TILELANG_HAS_PCCL_DISPATCH)
-    set_property(SOURCE src/ppu/codegen/rt_mod_ppu.cc APPEND PROPERTY
-      INCLUDE_DIRECTORIES "${_TILELANG_PCCL_INCLUDE_DIR}")
-    set_property(SOURCE src/ppu/codegen/rt_mod_ppu.cc APPEND PROPERTY
-      COMPILE_DEFINITIONS TILELANG_HAS_PCCL_DISPATCH=1)
-  endif()
-endif()
-
-list(APPEND TILELANG_ACTIVE_BACKEND_STUB_LINK ${CMAKE_DL_LIBS})
 # Source generation and lowering do not require the vendor SDK.
 file(GLOB TILE_LANG_PPU_ACTIVE_SRCS
   src/ppu/codegen/*.cc
