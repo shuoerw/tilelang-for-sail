@@ -425,6 +425,12 @@ class PassConfigKey(str, Enum):
     """Only show passes slower than this threshold (ms). 0 = show all. Default: 0"""
 
 
+_PPU_DISPATCH_TYPES = {
+    PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG.value: bool,
+    PassConfigKey.TL_PPU_ONE_BATCH_PER_CE.value: bool,
+    PassConfigKey.TL_PPU_TB_PER_CU.value: int,
+}
+
 _DEPRECATED_PASS_CONFIG_MESSAGES = {
     PassConfigKey.TL_DISABLE_TMA_LOWER.value: (
         "`tl.disable_tma_lower` is deprecated. Use `T.copy(..., disable_tma=True)` per-copy instead."
@@ -442,7 +448,9 @@ def normalize_pass_configs(pass_configs: dict[str | PassConfigKey, Any] | None) 
 
     for key, value in (pass_configs or {}).items():
         normalized_key = key.value if isinstance(key, PassConfigKey) else key
-
+        expected = _PPU_DISPATCH_TYPES.get(normalized_key)
+        if expected is not None and type(value) is not expected:
+            raise TypeError(f"{normalized_key} must be a {expected.__name__}")
         normalized[normalized_key] = value
 
         if normalized_key in _DEPRECATED_PASS_CONFIG_MESSAGES and normalized_key not in warned_keys:

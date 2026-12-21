@@ -59,30 +59,20 @@ def test_dispatch_config_types(key, value):
         _compile({key: value})
 
 
-def test_dispatch_requires_tvm_ffi():
+@pytest.mark.parametrize("backend", ["cython", "hgrtc"])
+def test_dispatch_requires_tvm_ffi(backend):
+    if backend == "hgrtc":
+        from tilelang.jit.adapter.hgrtc import is_hgrtc_available
+
+        if not is_hgrtc_available():
+            pytest.skip("Hgrtc unavailable")
     with pytest.raises(ValueError, match="execution_backend='tvm_ffi'"):
         JITKernel(
             _add_one,
             target={"kind": "ppu", "arch": "ppu_15"},
-            execution_backend="cython",
+            execution_backend=backend,
             pass_configs={PassConfigKey.TL_PPU_TB_PER_CU: 1},
         )
-
-
-def test_concurrent_first_launch_shares_host_module():
-    kernel = JITKernel(
-        _add_one, target={"kind": "ppu", "arch": "ppu_15"}, execution_backend="tvm_ffi", pass_configs={"tl.ppu.tb_per_cu": 2}
-    )
-    start = threading.Barrier(4, timeout=15)
-
-    def load():
-        start.wait()
-        return kernel.adapter._get_executable().jit()
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(load) for _ in range(4)]
-        modules = [future.result() for future in futures]
-    assert all(module.same_as(modules[0]) for module in modules)
 
 
 def _launch_concurrently(kernel):
@@ -110,7 +100,11 @@ def _exercise_dispatch_configs():
         {"tl.ppu.tb_per_cu": 8},
         {"tl.ppu.d2d_dispatch_pingpong": True, "tl.ppu.one_batch_per_ce": False, "tl.ppu.tb_per_cu": 2},
     ):
-        _launch_concurrently(_compile(config))
+        kernel = _compile(config)
+        # Argument validation must not mark the lazy host JIT as initialized.
+        with pytest.raises(ValueError, match="expected 2 inputs"):
+            kernel()
+        _launch_concurrently(kernel)
 
 
 @tilelang.testing.requires_ppu_compute_version_eq(1, 5)

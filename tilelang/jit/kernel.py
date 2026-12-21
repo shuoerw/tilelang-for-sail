@@ -37,12 +37,6 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 TargetLike = str | dict[str, object] | Target
 
-_PPU_DISPATCH_OPTIONS = {
-    PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG.value: bool,
-    PassConfigKey.TL_PPU_ONE_BATCH_PER_CE.value: bool,
-    PassConfigKey.TL_PPU_TB_PER_CU.value: int,
-}
-
 
 class JITKernel(Generic[_P, _T]):
     """
@@ -129,14 +123,6 @@ class JITKernel(Generic[_P, _T]):
             from tilelang.engine.host_mapped import validate_host_mapped_params
 
             validate_host_mapped_params(func, self.target, self.execution_backend, out_idx)
-
-        for key, expected in _PPU_DISPATCH_OPTIONS.items():
-            if key not in self.pass_configs:
-                continue
-            if self.target.kind.name != "ppu" or self.execution_backend != "tvm_ffi":
-                raise ValueError("PPU dispatch options require target='ppu' and execution_backend='tvm_ffi'")
-            if type(self.pass_configs[key]) is not expected:
-                raise TypeError(f"{key} must be a {expected.__name__}")
 
         if self.execution_backend == "cython":
             from tilelang.contrib.cc import get_cplus_compiler

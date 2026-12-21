@@ -14,6 +14,14 @@ namespace codegen {
 using ppu::CodeGenTileLangPPU;
 
 ffi::Module BuildTileLangPPUWithoutCompile(IRModule mod, Target target) {
+  auto ctx = tvm::transform::PassContext::Current();
+  if (ctx->config.count("tl.ppu.d2d_dispatch_pingpong") ||
+      ctx->config.count("tl.ppu.one_batch_per_ce") ||
+      ctx->config.count("tl.ppu.tb_per_cu")) {
+    TVM_FFI_THROW(ValueError)
+        << "PPU dispatch options require device compilation with "
+           "execution_backend='tvm_ffi'";
+  }
   bool output_ssa = false;
   CodeGenTileLangPPU cg;
   cg.Init(output_ssa);
