@@ -13,8 +13,9 @@ import torch
 import tilelang
 import tilelang.ppu.language as T
 import tilelang.testing
-from tilelang import PassConfigKey, tvm
+from tilelang import tvm
 from tilelang.jit.kernel import JITKernel
+from tilelang.ppu import PassConfigKey
 
 pytestmark = pytest.mark.skipif(
     tvm.ffi.get_global_func("target.build.tilelang_ppu", allow_missing=True) is None, reason="PPU codegen required"
@@ -38,12 +39,16 @@ def _compile(config, arch="ppu_15"):
         ("ppu_15", PassConfigKey.TL_PPU_TB_PER_CU, 0),
         ("ppu_15", PassConfigKey.TL_PPU_TB_PER_CU, 9),
         ("ppu_10", PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG, True),
-        ("ppu_17", PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG, True),
     ],
 )
 def test_invalid_dispatch_config(arch, key, value):
     with pytest.raises(ValueError, match=key.value):
         _compile({key: value}, arch)
+
+
+def test_dispatch_rejects_unknown_arch():
+    with pytest.raises(ValueError, match="Unsupported PPU arch 'ppu_17'"):
+        _compile({PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG: True}, "ppu_17")
 
 
 @pytest.mark.parametrize(

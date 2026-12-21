@@ -77,15 +77,27 @@ struct DispatchConfig {
 
   static std::optional<DispatchConfig> FromPassContext(const Target &target) {
     auto ctx = tvm::transform::PassContext::Current();
-    auto ping = ctx->GetConfig<Bool>(tl::kPpuD2DDispatchPingPong);
-    auto batch = ctx->GetConfig<Bool>(tl::kPpuOneBatchPerCE);
-    auto tb = ctx->GetConfig<Integer>(tl::kPpuTbPerCu);
+    auto read = [&](const char *key,
+                    bool expect_bool) -> std::optional<int64_t> {
+      auto value = ctx->GetConfig<PrimExpr>(key);
+      if (!value.has_value())
+        return std::nullopt;
+      const auto *imm = value.value().as<IntImmNode>();
+      if (!imm || !(expect_bool ? imm->dtype.is_bool() : imm->dtype.is_int())) {
+        TVM_FFI_THROW(TypeError)
+            << key << " must be " << (expect_bool ? "a bool" : "an int");
+      }
+      return imm->value;
+    };
+    auto ping = read(tl::kPpuD2DDispatchPingPong, true);
+    auto batch = read(tl::kPpuOneBatchPerCE, true);
+    auto tb = read(tl::kPpuTbPerCu, false);
     if (!ping.has_value() && !batch.has_value() && !tb.has_value()) {
       return std::nullopt;
     }
-    bool ping_enabled = ping.value_or(Bool(false));
-    bool one_batch = batch.value_or(Bool(true));
-    int64_t count = tb.value_or(Integer(1)).IntValue();
+    bool ping_enabled = ping.value_or(false);
+    bool one_batch = batch.value_or(true);
+    int64_t count = tb.value_or(1);
     if (!ValidBlockCount(count)) {
       TVM_FFI_THROW(ValueError) << tl::kPpuTbPerCu << " must be in [1, 8]";
     }
@@ -129,15 +141,13 @@ struct DispatchConfig {
         &minor, HG_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
 
     // Cached modules bypass the target check in FromPassContext.
-    // The driver reports PPU 1.0 and 1.5 as compute capabilities 8.0 and 8.9.
-    const bool ppu10 = major == 8 && minor == 0;
-    const bool ppu15 = major == 8 && minor == 9;
-    if (!ppu10 && !ppu15) {
+    const int arch = tl::GetPPUArchFromComputeCapability(major, minor);
+    if (arch != 10 && arch != 15) {
       TVM_FFI_THROW(RuntimeError)
           << "Unsupported PPU dispatch layout for compute capability " << major
           << "." << minor;
     }
-    if (ping_pong && !ppu15) {
+    if (ping_pong && arch != 15) {
       TVM_FFI_THROW(RuntimeError)
           << tl::kPpuD2DDispatchPingPong << " requires PPU 1.5";
     }
@@ -151,7 +161,7 @@ struct DispatchConfig {
     constexpr int kD2DPingPong = 1 << 25;
     const int strategy =
         (one_batch ? kOneBatchPerCE : 0) | (tb_per_cu << kTbPerCuShift) |
-        (ppu10 ? kUnitYStep : 0) | (ping_pong ? kD2DPingPong : 0);
+        (arch == 10 ? kUnitYStep : 0) | (ping_pong ? kD2DPingPong : 0);
     HGGC_DRIVER_CALL(hgFuncSetAttribute(
         func, HG_FUNC_ATTRIBUTE_DISPATCH_STRATEGY, strategy));
   }

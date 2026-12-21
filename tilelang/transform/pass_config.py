@@ -218,21 +218,6 @@ class PassConfigKey(str, Enum):
     Default: True
     """
 
-    TL_PPU_D2D_DISPATCH_PINGPONG = "tl.ppu.d2d_dispatch_pingpong"
-    """Alternate CTA dispatch between dies on PPU 1.5 (bool, default False).
-
-    On PPU 1.0 and 1.5, the tvm_ffi backend applies explicit dispatch
-    settings once per device function before its first launch. Setting any
-    option uses the defaults below for omitted fields. Omit all three to
-    preserve the driver's strategy.
-    """
-
-    TL_PPU_ONE_BATCH_PER_CE = "tl.ppu.one_batch_per_ce"
-    """Dispatch one batch per CE (bool, default True, PPU tvm_ffi only)."""
-
-    TL_PPU_TB_PER_CU = "tl.ppu.tb_per_cu"
-    """Thread blocks per CU (int, 1–8, default 1, PPU tvm_ffi only)."""
-
     TL_ENABLE_LOWER_LDGSTG = "tl.enable_lower_ldgstg"
     """Enable non-predicated LDG/STG lowering for global memory access.
     When enabled, converts Ramp-based global buffer load/store to ldg/stg intrinsics.
@@ -425,12 +410,6 @@ class PassConfigKey(str, Enum):
     """Only show passes slower than this threshold (ms). 0 = show all. Default: 0"""
 
 
-_PPU_DISPATCH_TYPES = {
-    PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG.value: bool,
-    PassConfigKey.TL_PPU_ONE_BATCH_PER_CE.value: bool,
-    PassConfigKey.TL_PPU_TB_PER_CU.value: int,
-}
-
 _DEPRECATED_PASS_CONFIG_MESSAGES = {
     PassConfigKey.TL_DISABLE_TMA_LOWER.value: (
         "`tl.disable_tma_lower` is deprecated. Use `T.copy(..., disable_tma=True)` per-copy instead."
@@ -448,9 +427,7 @@ def normalize_pass_configs(pass_configs: dict[str | PassConfigKey, Any] | None) 
 
     for key, value in (pass_configs or {}).items():
         normalized_key = key.value if isinstance(key, PassConfigKey) else key
-        expected = _PPU_DISPATCH_TYPES.get(normalized_key)
-        if expected is not None and type(value) is not expected:
-            raise TypeError(f"{normalized_key} must be a {expected.__name__}")
+
         normalized[normalized_key] = value
 
         if normalized_key in _DEPRECATED_PASS_CONFIG_MESSAGES and normalized_key not in warned_keys:
