@@ -3,6 +3,7 @@
 #include "codegen_ppu.h"
 #include "codegen_ppu_utils.h"
 #include "config.h"
+#include "ppu/op/builtin.h"
 #include "ppu/target_utils.h"
 #include "runtime/pack_args.h"
 #include "runtime/thread_storage_scope.h"
@@ -64,13 +65,6 @@ namespace {
 
 static constexpr const int kMaxNumPPUs = 32;
 
-constexpr const char *kPingPong = "tl.ppu.d2d_dispatch_pingpong";
-constexpr const char *kOneBatch = "tl.ppu.one_batch_per_ce";
-constexpr const char *kTbPerCu = "tl.ppu.tb_per_cu";
-TVM_REGISTER_PASS_CONFIG_OPTION(kPingPong, Bool);
-TVM_REGISTER_PASS_CONFIG_OPTION(kOneBatch, Bool);
-TVM_REGISTER_PASS_CONFIG_OPTION(kTbPerCu, Integer);
-
 struct DispatchConfig {
   static constexpr uint8_t kVersion = 1;
   uint8_t ping_pong;
@@ -83,9 +77,9 @@ struct DispatchConfig {
 
   static std::optional<DispatchConfig> FromPassContext(const Target &target) {
     auto ctx = tvm::transform::PassContext::Current();
-    auto ping = ctx->GetConfig<Bool>(kPingPong);
-    auto batch = ctx->GetConfig<Bool>(kOneBatch);
-    auto tb = ctx->GetConfig<Integer>(kTbPerCu);
+    auto ping = ctx->GetConfig<Bool>(tl::kPpuD2DDispatchPingPong);
+    auto batch = ctx->GetConfig<Bool>(tl::kPpuOneBatchPerCE);
+    auto tb = ctx->GetConfig<Integer>(tl::kPpuTbPerCu);
     if (!ping.has_value() && !batch.has_value() && !tb.has_value()) {
       return std::nullopt;
     }
@@ -93,11 +87,12 @@ struct DispatchConfig {
     bool one_batch = batch.value_or(Bool(true));
     int64_t count = tb.value_or(Integer(1)).IntValue();
     if (!ValidBlockCount(count)) {
-      TVM_FFI_THROW(ValueError) << kTbPerCu << " must be in [1, 8]";
+      TVM_FFI_THROW(ValueError) << tl::kPpuTbPerCu << " must be in [1, 8]";
     }
     if (ping_enabled && (!target->GetAttr<ffi::String>("arch").has_value() ||
                          tl::GetPPUArchInt(target) != 15)) {
-      TVM_FFI_THROW(ValueError) << kPingPong << " requires PPU 1.5";
+      TVM_FFI_THROW(ValueError)
+          << tl::kPpuD2DDispatchPingPong << " requires PPU 1.5";
     }
     return DispatchConfig{ping_enabled, one_batch, static_cast<uint8_t>(count)};
   }
@@ -143,7 +138,8 @@ struct DispatchConfig {
           << "." << minor;
     }
     if (ping_pong && !ppu15) {
-      TVM_FFI_THROW(RuntimeError) << kPingPong << " requires PPU 1.5";
+      TVM_FFI_THROW(RuntimeError)
+          << tl::kPpuD2DDispatchPingPong << " requires PPU 1.5";
     }
 
     // Bits 2 and 7:4 are common to both layouts. Only PPU 1.0 encodes the
